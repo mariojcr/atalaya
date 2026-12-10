@@ -182,9 +182,39 @@ pub fn params_filter(service: &str, host: &str, level: &str, q: &str) -> String 
         out.push(format!("level:in({})", ls.join(",")));
     }
     if !q.is_empty() {
-        out.push(format!("_msg:~{}", quote(&format!("(?i){}", regex_escape(q)))));
+        out.push(text_filter(q));
     }
     out.join(" ")
+}
+
+/// The search box: the text as words or a phrase in the cases logs usually write it, with
+/// contains_common_case, which VictoriaLogs answers from its bloom filters instead of reading every
+/// message. Each word gets a capital first letter, since the filter also tries the text in lower
+/// and upper case and with each capital lowered: "connection refused" finds "connection refused",
+/// "Connection refused", "CONNECTION REFUSED"… Whole words, not parts of one ("timeout" does not
+/// find "readTimeout"). Text without a word (only punctuation) keeps the case-insensitive regexp
+fn text_filter(q: &str) -> String {
+    let q = q.trim();
+    if !q.chars().any(char::is_alphanumeric) {
+        return format!("_msg:~{}", quote(&format!("(?i){}", regex_escape(q))));
+    }
+    let phrase: Vec<String> = q
+        .split(' ')
+        .map(|w| {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(c) => c.to_uppercase().chain(cs).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    let phrase = phrase.join(" ");
+    // The filter tries every subset of the capitals and refuses more than 10 (an error, not a slow
+    // query): a longer phrase goes to i(), case-insensitive too, without the bloom filters
+    if phrase.chars().filter(|c| c.is_uppercase()).count() > 10 {
+        return format!("_msg:i({})", quote(q));
+    }
+    format!("_msg:contains_common_case({})", quote(&phrase))
 }
 
 /// A stats or field value as a number (VictoriaLogs writes numbers as strings)
@@ -243,8 +273,25 @@ mod tests {
         assert!(filters(&["bad field:x".into()]).is_err());
         assert_eq!(
             params_filter("dns", "", "ERROR,WARN", "time out"),
-            r#"job:="dns" level:in("ERROR","WARN") _msg:~"(?i)time out""#
+            r#"job:="dns" level:in("ERROR","WARN") _msg:contains_common_case("Time Out")"#
         );
+    }
+
+    #[test]
+    fn the_search_box_looks_for_words_in_their_usual_cases() {
+        assert_eq!(text_filter("timeout"), r#"_msg:contains_common_case("Timeout")"#);
+        assert_eq!(text_filter(" connection refused "), r#"_msg:contains_common_case("Connection Refused")"#);
+        // What was typed in capitals stays: the filter lowers each capital on its own
+        assert_eq!(text_filter("OOMKilled"), r#"_msg:contains_common_case("OOMKilled")"#);
+        assert_eq!(text_filter("ñandú error:"), r#"_msg:contains_common_case("Ñandú Error:")"#);
+        assert_eq!(text_filter(r#"say "hi""#), r#"_msg:contains_common_case("Say \"hi\"")"#);
+        // Without a word there is nothing to look up: the regexp, as before
+        assert_eq!(text_filter("->"), r#"_msg:~"(?i)->""#);
+        // More than 10 capitals is more than contains_common_case takes
+        let long = "the request to the backend was closed by the peer before any answer";
+        assert_eq!(text_filter(long), format!("_msg:i({})", quote(long)));
+        assert_eq!(text_filter("ABCDEFGHIJ"), r#"_msg:contains_common_case("ABCDEFGHIJ")"#);
+        assert_eq!(text_filter("ABCDEFGHIJK"), r#"_msg:i("ABCDEFGHIJK")"#);
     }
 
     #[test]

@@ -108,7 +108,14 @@ extrapolated `rate`, so the two can differ slightly on the same data.
 Common parameters: `range=1h` or `start`/`end` (Unix seconds, from the epoch to
 a day ahead), `service`, `host`, `level`,
 `q` (case-insensitive text), `limit`, `breakdown=<field>` for the histogram,
-`docs_only=true` for the lines alone, and any number of `f=` filters:
+`docs_only=true` for the lines alone, and any number of `f=` filters.
+
+On ClickHouse, `q` finds the text anywhere in the message. On VictoriaLogs it
+finds whole words or a phrase in the cases logs usually write them (`timeout`
+finds `timeout`, `Timeout` and `TIMEOUT`, but not `readTimeout`), from its
+bloom filters instead of reading every message; text without a word keeps the
+case-insensitive substring search. The `body~text` filter is a substring search
+on both:
 
 ```
 field:value      equal             -field:value     not equal
