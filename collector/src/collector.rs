@@ -357,11 +357,12 @@ impl Collector {
     pub(crate) async fn scrape_all(self: &Arc<Self>) {
         let host: Labels = [("host.name".to_owned(), self.cfg.node.clone())].into();
         let mut jobs = Vec::new();
-        for t in &self.cfg.scrape.static_targets {
+        for t in self.cfg.scrape.static_targets.iter().filter(|_| self.cfg.scrape.enabled) {
             jobs.push((t.service.clone(), t.url.clone(), t.token_file.clone(), host.clone()));
         }
         let mut complete = true;
-        if let Some(nomad) = &self.nomad {
+        // With scraping off, Nomad is still there for the allocation logs, but nothing is discovered
+        if let Some(nomad) = self.nomad.as_ref().filter(|_| self.cfg.scrape.enabled) {
             let (targets, full) = self.discovered(nomad.targets().await).await;
             complete = full;
             for t in targets {
@@ -666,6 +667,47 @@ mod tests {
         );
         assert!(got[1].starts_with("get /web ") && !got[1].contains("authorization"), "{got:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_scraping_off_no_target_is_asked() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (mut c, _) = collector("scrape-off");
+        // Validation forbids listing targets with scraping off; set them by hand to see they are skipped
+        c.cfg.scrape.enabled = false;
+        c.cfg.scrape.static_targets = vec![crate::config::StaticTarget {
+            service: "web".into(),
+            url: format!("http://{addr}/metrics"),
+            token_file: None,
+        }];
+        let c = Arc::new(c);
+        c.scrape_all().await;
+        let asked = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(asked.is_err(), "the target was scraped");
+        // (the host readers, chronyd here, carry on: they are not scrapes)
+        let target = addr.to_string();
+        let keys: Vec<String> = c.registry.lock().await.sources.keys().cloned().collect();
+        assert!(
+            !keys.iter().any(|k| k.contains(&target)),
+            "no up nor scrape_duration_seconds without scraping: {keys:?}"
+        );
+
+        // The same collector with scraping on asks the target and writes its up
+        let (mut on, _) = collector("scrape-on");
+        on.cfg.scrape.static_targets = c.cfg.scrape.static_targets.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nup 1\n").await;
+            }
+        });
+        let on = Arc::new(on);
+        on.scrape_all().await;
+        let keys: Vec<String> = on.registry.lock().await.sources.keys().cloned().collect();
+        assert!(keys.iter().any(|k| k.contains(&target)), "scraping on writes the target's series: {keys:?}");
     }
 
     /// A collector without Nomad or host sources whose sink cannot send

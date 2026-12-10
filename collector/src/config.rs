@@ -61,6 +61,11 @@ impl Config {
     /// when the task that uses it gets there
     pub(crate) fn validate(&self) -> Result<()> {
         parse_duration(&self.scrape.interval).context("scrape.interval")?;
+        // Targets listed under a scrape that is off would be ignored without a word
+        anyhow::ensure!(
+            self.scrape.enabled || self.scrape.static_targets.is_empty(),
+            "scrape.enabled is false but scrape.static_targets lists targets: remove them or enable scraping"
+        );
         anyhow::ensure!(
             self.clickhouse.is_some() || self.victoria.is_some(),
             "nowhere to send: configure clickhouse, victoria or both"
@@ -209,6 +214,10 @@ pub(crate) struct NomadConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScrapeConfig {
+    /// false: no Nomad discovery and no static targets, for when another agent (vmagent, Prometheus)
+    /// scrapes the node. Logs, host metrics and the collector's own metrics carry on
+    #[serde(default = "yes")]
+    pub(crate) enabled: bool,
     #[serde(default = "default_interval")]
     pub(crate) interval: String,
     #[serde(default)]
@@ -221,6 +230,7 @@ pub(crate) struct ScrapeConfig {
 impl Default for ScrapeConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             interval: default_interval(),
             static_targets: Vec::new(),
         }
@@ -405,6 +415,21 @@ mod tests {
         let cfg: Config = serde_saphyr::from_str("node: h\nstate_dir: /s\nclickhouse: { url: 'http://c:8123/', user: u }\n").unwrap();
         cfg.validate().unwrap();
         assert_eq!(parse_duration(&cfg.scrape.interval).unwrap(), Duration::from_secs(15));
+        assert!(cfg.scrape.enabled, "scraping is on unless it is turned off");
+    }
+
+    #[test]
+    fn scraping_can_be_turned_off_but_not_with_targets_listed() {
+        let base = "node: h\nstate_dir: /s\nclickhouse: { url: 'http://c:8123/', user: u }\n";
+        let off: Config = serde_saphyr::from_str(&format!("{base}scrape: {{ enabled: false }}\n")).unwrap();
+        off.validate().unwrap();
+        assert!(!off.scrape.enabled);
+        let listed: Config = serde_saphyr::from_str(&format!(
+            "{base}scrape:\n  enabled: false\n  static_targets:\n    - {{ service: web, url: 'http://127.0.0.1:9000/metrics' }}\n"
+        ))
+        .unwrap();
+        let e = format!("{:#}", listed.validate().unwrap_err());
+        assert!(e.contains("scrape.enabled is false"), "{e}");
     }
 
     #[test]

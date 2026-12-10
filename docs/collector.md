@@ -38,6 +38,9 @@ nomad:                         # optional: service discovery and allocation logs
   scrape_tokens: /secrets/scrape     # optional: bearer tokens for services tagged metrics_token=<name>
 
 scrape:
+  enabled: true                # default true; false: no Nomad discovery and no static targets, for
+                               # when another agent (vmagent, Prometheus) scrapes the node. Logs, host
+                               # metrics and the collector's own metrics carry on
   interval: 15s                # default 15s
   static_targets:              # endpoints that are not discovered through Nomad
     - { service: node-exporter, url: http://localhost:9100/metrics }
