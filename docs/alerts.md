@@ -11,6 +11,7 @@ defaults:
   for: 5m             # how long a condition must hold before firing
   group_wait: 30s     # notifications that happen within this window go together
   notify: [default]   # channels used by rules without their own `notify`
+  lang: en            # language of the rules' texts in notifications: en | es
 
 channels:
   default:
@@ -87,6 +88,35 @@ hold them (`url_env`, `token_env`, `bot_token_env`, `chat_id_env`). The alerts
 page shows whether each channel has its variables. `ATALAYA_PUBLIC_URL` adds a
 link to the UI to every notification. Notifications are sent on transitions;
 there are no periodic reminders for alerts that stay firing.
+
+`defaults.lang` picks the language of the rules' texts (title, summary and
+runbook) in every channel; a text without that language falls back to `en`.
+Atalaya's own words (`firing`, `resolved`, Slack's field names) stay in English.
+
+### Webhook
+
+A `webhook` channel POSTs each batch as JSON:
+
+```jsonc
+{
+  "status": "firing",                  // firing | resolved | mixed
+  "title": "atalaya · 1 warning firing",
+  "text": "🟠 Disk full (instance=host-1,mountpoint=/)\n   / at 91 %",
+  "alerts": [{
+    "rule": "disk-full", "title": "Disk full", "severity": "warning",
+    "state": "firing",                 // or resolved
+    "labels": { "instance": "host-1", "mountpoint": "/" },
+    "value": 91, "summary": "/ at 91 %",
+    "ts": 1765480000,                  // this transition
+    "since": 1765479400,               // when it started firing (a resolved one: how long it lasted)
+    "runbook": "https://…",            // or null
+    "links": { "alerts": "…/#/alerts", "dashboard": "…/#/dashboards/nodes", "logs": "…/#/logs?q=…" }
+  }]
+}
+```
+
+`links` is empty without `ATALAYA_PUBLIC_URL`; `dashboard` comes from the rule's
+`dashboard` and `logs` from its `job` label.
 
 ### Slack
 

@@ -55,6 +55,13 @@ pub struct Defaults {
     pub group_wait: String,
     #[serde(default = "d_notify")]
     pub notify: Vec<String>,
+    /// Language of the rules' texts (title, summary, runbook) in notifications: `en` or `es`. A
+    /// text without that language falls back to `en`
+    #[serde(default = "d_lang")]
+    pub lang: String,
+}
+fn d_lang() -> String {
+    "en".into()
 }
 fn d_every() -> String {
     "30s".into()
@@ -75,6 +82,7 @@ impl Default for Defaults {
             for_: d_for(),
             group_wait: d_group_wait(),
             notify: d_notify(),
+            lang: d_lang(),
         }
     }
 }
@@ -214,6 +222,9 @@ pub fn load_config(path: &Path) -> Result<Config> {
 }
 
 fn validate(cfg: &Config) -> Result<()> {
+    if !["en", "es"].contains(&cfg.defaults.lang.as_str()) {
+        bail!("defaults.lang must be en or es, not '{}'", cfg.defaults.lang);
+    }
     crate::query::parse_duration(&cfg.defaults.every).context("defaults.every")?;
     crate::query::parse_duration(&cfg.defaults.for_).context("defaults.for")?;
     crate::query::parse_duration(&cfg.defaults.group_wait).context("defaults.group_wait")?;
@@ -896,7 +907,7 @@ impl Alerts {
                             }
                         },
                         _ => {
-                            let msg = Message::build(&cfg, &trs, "en");
+                            let msg = Message::build(&cfg, &trs, &cfg.defaults.lang);
                             match send(&self.http, ch, &msg).await {
                                 Ok(()) => (ids.clone(), None),
                                 Err(e) => (vec![], Some((ch.kind(), e))),
@@ -1122,6 +1133,7 @@ pub struct Message {
 
 impl Message {
     pub fn build(cfg: &Config, trs: &[&Transition], lang: &str) -> Message {
+        let base = std::env::var("ATALAYA_PUBLIC_URL").ok().filter(|b| !b.is_empty());
         let mut firing = Vec::new();
         let mut resolved = Vec::new();
         let mut alerts = Vec::new();
@@ -1131,7 +1143,9 @@ impl Message {
             let line = format!("{}{}", rule.title.get(lang), if who.is_empty() { String::new() } else { format!(" ({who})") });
             alerts.push(
                 json!({ "rule": rule.id, "title": rule.title.get(lang), "severity": rule.severity, "state": tr.to, "labels": tr.labels,
-                                "value": tr.value, "summary": rule.render_summary(lang, &tr.labels, tr.value), "ts": tr.ts }),
+                                "value": tr.value, "summary": rule.render_summary(lang, &tr.labels, tr.value), "ts": tr.ts,
+                                "since": tr.since, "runbook": rule.runbook.as_ref().map(|r| r.get(lang)),
+                                "links": alert_links(base.as_deref(), rule, &tr.labels) }),
             );
             if tr.to == "firing" {
                 firing.push((
@@ -1159,6 +1173,21 @@ impl Message {
         }
         Message { title, text, worst, alerts }
     }
+}
+
+/// Where to look at an alert, for the webhook: the alerts page, the rule's dashboard and the logs
+/// of its service (the `job` label). Empty without ATALAYA_PUBLIC_URL
+fn alert_links(base: Option<&str>, rule: &Rule, labels: &Labels) -> Value {
+    let Some(b) = base.map(|b| b.trim_end_matches('/')) else { return json!({}) };
+    let mut links = serde_json::Map::new();
+    links.insert("alerts".into(), json!(format!("{b}/#/alerts")));
+    if let Some(d) = &rule.dashboard {
+        links.insert("dashboard".into(), json!(format!("{b}/#/dashboards/{d}")));
+    }
+    if let Some(svc) = labels.get("job") {
+        links.insert("logs".into(), json!(format!("{b}/#/logs?q={}", url_encode(&format!("service:{svc}")))));
+    }
+    Value::Object(links)
 }
 
 fn sev_icon(s: Severity) -> &'static str {
@@ -1399,7 +1428,7 @@ fn url_encode(s: &str) -> String {
 
 /// The links of a card: the alerts page, the rule's dashboard, the logs of its service (the `job`
 /// label), its runbook, and the rule id
-fn slack_links(base: Option<&str>, rule: &Rule, labels: &Labels) -> String {
+fn slack_links(base: Option<&str>, rule: &Rule, labels: &Labels, lang: &str) -> String {
     let mut parts = Vec::new();
     if let Some(b) = base.map(|b| b.trim_end_matches('/')) {
         parts.push(format!("<{b}/#/alerts|View alert>"));
@@ -1410,7 +1439,7 @@ fn slack_links(base: Option<&str>, rule: &Rule, labels: &Labels) -> String {
             parts.push(format!("<{b}/#/logs?q={}|Logs of {}>", url_encode(&format!("service:{svc}")), slack_esc(svc)));
         }
     }
-    if let Some(rb) = rule.runbook.as_ref().map(|r| r.get("en"))
+    if let Some(rb) = rule.runbook.as_ref().map(|r| r.get(lang))
         && (rb.starts_with("https://") || rb.starts_with("http://"))
     {
         parts.push(format!("<{rb}|Runbook>"));
@@ -1431,13 +1460,13 @@ fn text_section(text: String) -> Option<Value> {
     (!text.trim().is_empty()).then(|| json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } }))
 }
 
-fn firing_card(rule: &Rule, tr: &Transition, spark: Option<&[f64]>, base: Option<&str>) -> Value {
-    let summary = rule.render_summary("en", &tr.labels, tr.value);
+fn firing_card(rule: &Rule, tr: &Transition, spark: Option<&[f64]>, base: Option<&str>, lang: &str) -> Value {
+    let summary = rule.render_summary(lang, &tr.labels, tr.value);
     let title = format!(
         "{} {} · {}",
         sev_icon(rule.severity),
         sev_name(rule.severity).to_uppercase(),
-        rule.title.get("en")
+        rule.title.get(lang)
     );
     // Up to 8 labels: a section takes 10 fields, and Since and Value are two
     let mut fields: Vec<Value> = tr
@@ -1461,23 +1490,23 @@ fn firing_card(rule: &Rule, tr: &Transition, spark: Option<&[f64]>, base: Option
         blocks.push(json!({ "type": "section", "text": { "type": "mrkdwn",
             "text": format!("*Last hour*   `{line}`   {} → {}", fmt_value(first), fmt_value(last)) } }));
     }
-    blocks.push(json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": slack_links(base, rule, &tr.labels) }] }));
+    blocks.push(json!({ "type": "context", "elements": [{ "type": "mrkdwn", "text": slack_links(base, rule, &tr.labels, lang) }] }));
     slack_card(&format!("{title} — {summary}"), &title, sev_color(rule.severity), blocks)
 }
 
-fn resolved_card(rule: &Rule, tr: &Transition, base: Option<&str>) -> Value {
+fn resolved_card(rule: &Rule, tr: &Transition, base: Option<&str>, lang: &str) -> Value {
     let lasted = tr.since.map(|s| format!(" — after {}", human_duration(tr.ts - s))).unwrap_or_default();
-    let title = format!("✅ RESOLVED · {}{lasted}", rule.title.get("en"));
+    let title = format!("✅ RESOLVED · {}{lasted}", rule.title.get(lang));
     let fired = tr.since.map(|s| format!("Fired {} · ", slack_time(s, false))).unwrap_or_default();
     let mut blocks: Vec<Value> = text_section(labels_line(&tr.labels)).into_iter().collect();
     blocks.push(json!({ "type": "context", "elements": [{ "type": "mrkdwn",
-        "text": format!("{fired}resolved {} · last value `{}`  ·  {}", slack_time(tr.ts, false), fmt_value(tr.value), slack_links(base, rule, &tr.labels)) }] }));
+        "text": format!("{fired}resolved {} · last value `{}`  ·  {}", slack_time(tr.ts, false), fmt_value(tr.value), slack_links(base, rule, &tr.labels, lang)) }] }));
     slack_card(&title, &title, RESOLVED_COLOR, blocks)
 }
 
 /// Fired and resolved within the same batch: one line instead of two cards
-fn flap_card(rule: &Rule, fired: &Transition, resolved: &Transition, base: Option<&str>) -> Value {
-    let title = format!("⚡ FLAPPING · {}", rule.title.get("en"));
+fn flap_card(rule: &Rule, fired: &Transition, resolved: &Transition, base: Option<&str>, lang: &str) -> Value {
+    let title = format!("⚡ FLAPPING · {}", rule.title.get(lang));
     let start = fired.since.unwrap_or(fired.ts);
     let when = format!(
         "{} → {} ({})",
@@ -1489,7 +1518,7 @@ fn flap_card(rule: &Rule, fired: &Transition, resolved: &Transition, base: Optio
     let blocks = vec![
         json!({ "type": "section", "text": { "type": "mrkdwn", "text": if labels.is_empty() { when } else { format!("{labels} · {when}") } } }),
         json!({ "type": "context", "elements": [{ "type": "mrkdwn",
-            "text": format!("Fired and resolved within the same batch  ·  {}", slack_links(base, rule, &resolved.labels)) }] }),
+            "text": format!("Fired and resolved within the same batch  ·  {}", slack_links(base, rule, &resolved.labels, lang)) }] }),
     ];
     slack_card(&title, &title, FLAP_COLOR, blocks)
 }
@@ -1522,11 +1551,14 @@ fn slack_cards_for(cfg: &Config, trs: &[&Transition], sparks: &HashMap<String, V
             continue;
         };
         if last.to == "firing" {
-            firing.push((rule.severity, (firing_card(rule, last, sparks.get(&key).map(|v| v.as_slice()), base), idx)));
+            firing.push((
+                rule.severity,
+                (firing_card(rule, last, sparks.get(&key).map(|v| v.as_slice()), base, &cfg.defaults.lang), idx),
+            ));
         } else if let Some(fired) = ts.iter().find(|t| t.to == "firing") {
-            flaps.push((flap_card(rule, fired, last, base), idx));
+            flaps.push((flap_card(rule, fired, last, base, &cfg.defaults.lang), idx));
         } else {
-            resolved.push((resolved_card(rule, last, base), idx));
+            resolved.push((resolved_card(rule, last, base, &cfg.defaults.lang), idx));
         }
     }
     firing.sort_by_key(|f| std::cmp::Reverse(f.0));
@@ -1834,6 +1866,57 @@ rules:
     /// A card per alert: firing ones first, the worst severity first; a firing card has its labels
     /// as fields, the time it fired as a Slack date, its value, the sparkline and the links; the
     /// title appears once (the top-level text only goes to the notification)
+    /// defaults.lang picks the rules' texts; the webhook gets when each alert started, its runbook
+    /// and where to look at it
+    #[test]
+    fn notifications_in_the_configured_language_with_since_runbook_and_links() {
+        let cfg: Config = serde_saphyr::from_str(
+            r#"
+defaults: { lang: es }
+channels: { default: { type: log } }
+rules:
+  - id: a
+    title: { en: Disk full, es: Disco lleno }
+    severity: warning
+    expr: x
+    summary: { en: "{{mountpoint}} at {{value}} %", es: "{{mountpoint}} al {{value}} %" }
+    runbook: { en: "https://wiki.example/disk", es: "https://wiki.example/disco" }
+    dashboard: nodes
+  - { id: b, title: Only English, severity: info, expr: y, summary: "same" }
+"#,
+        )
+        .unwrap();
+        validate(&cfg).unwrap();
+        let a = tr(
+            "a",
+            &[("instance", "host-1"), ("job", "node"), ("mountpoint", "/")],
+            "resolved",
+            2000,
+            Some(800),
+            80.0,
+        );
+        let b = tr("b", &[], "firing", 2000, Some(2000), 1.0);
+        let m = Message::build(&cfg, &[&a, &b], &cfg.defaults.lang);
+        assert_eq!(m.alerts[0]["title"], "Disco lleno");
+        assert_eq!(m.alerts[0]["summary"], "/ al 80 %");
+        assert_eq!(m.alerts[0]["runbook"], "https://wiki.example/disco");
+        assert_eq!((m.alerts[0]["since"].as_i64(), m.alerts[0]["ts"].as_i64()), (Some(800), Some(2000)));
+        assert_eq!(m.alerts[1]["title"], "Only English", "a text without the language falls back");
+        assert!(m.alerts[1]["runbook"].is_null());
+        assert!(m.text.contains("✅ Disco lleno"), "{}", m.text);
+
+        let rule = &cfg.rules[0];
+        assert_eq!(
+            alert_links(Some("https://atalaya.example/"), rule, &a.labels),
+            json!({ "alerts": "https://atalaya.example/#/alerts", "dashboard": "https://atalaya.example/#/dashboards/nodes",
+                    "logs": "https://atalaya.example/#/logs?q=service%3Anode" })
+        );
+        assert_eq!(alert_links(None, rule, &a.labels), json!({}));
+
+        let bad: Config = serde_saphyr::from_str("defaults: { lang: fr }\nchannels: { default: { type: log } }\nrules: []\n").unwrap();
+        assert!(validate(&bad).is_err());
+    }
+
     #[test]
     fn slack_cards_one_per_alert_with_fields_sparkline_and_links() {
         let cfg = slack_cfg();
