@@ -907,7 +907,12 @@ impl Alerts {
                             }
                         },
                         _ => {
-                            let msg = Message::build(&cfg, &trs, &cfg.defaults.lang);
+                            // A webhook also gets the hour before each alert fired, to draw it
+                            let series = match (ch, engine) {
+                                (Channel::Webhook { .. }, Some(e)) => alert_series(e, &cfg, &trs, SERIES_STEP).await,
+                                _ => HashMap::new(),
+                            };
+                            let msg = Message::build(&cfg, &trs, &cfg.defaults.lang, &series);
                             match send(&self.http, ch, &msg).await {
                                 Ok(()) => (ids.clone(), None),
                                 Err(e) => (vec![], Some((ch.kind(), e))),
@@ -1132,7 +1137,9 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn build(cfg: &Config, trs: &[&Transition], lang: &str) -> Message {
+    /// `series`: the points of the firing alerts that have them (alert_series), which go with
+    /// them as `series` and, when the rule compares against a number, `threshold`
+    pub fn build(cfg: &Config, trs: &[&Transition], lang: &str, series: &HashMap<String, Vec<(i64, f64)>>) -> Message {
         let base = std::env::var("ATALAYA_PUBLIC_URL").ok().filter(|b| !b.is_empty());
         let mut firing = Vec::new();
         let mut resolved = Vec::new();
@@ -1141,12 +1148,23 @@ impl Message {
             let Some(rule) = cfg.rules.iter().find(|r| r.id == tr.rule) else { continue };
             let who = labels_text(&tr.labels);
             let line = format!("{}{}", rule.title.get(lang), if who.is_empty() { String::new() } else { format!(" ({who})") });
-            alerts.push(
-                json!({ "rule": rule.id, "title": rule.title.get(lang), "severity": rule.severity, "state": tr.to, "labels": tr.labels,
+            let mut alert = json!({ "rule": rule.id, "title": rule.title.get(lang), "severity": rule.severity, "state": tr.to, "labels": tr.labels,
                                 "value": tr.value, "summary": rule.render_summary(lang, &tr.labels, tr.value), "ts": tr.ts,
                                 "since": tr.since, "runbook": rule.runbook.as_ref().map(|r| r.get(lang)),
-                                "links": alert_links(base.as_deref(), rule, &tr.labels) }),
-            );
+                                "links": alert_links(base.as_deref(), rule, &tr.labels) });
+            // JSON has no NaN or infinity: those points are left out
+            if tr.to == "firing"
+                && let Some(pts) = series.get(&instance_key(&tr.rule, &tr.labels))
+            {
+                let pts: Vec<(i64, f64)> = pts.iter().copied().filter(|p| p.1.is_finite()).collect();
+                if pts.len() >= 2 {
+                    alert["series"] = json!(pts);
+                    if let Some((op, v)) = spark_threshold(&rule.expr).filter(|t| t.1.is_finite()) {
+                        alert["threshold"] = json!({ "op": op, "value": v });
+                    }
+                }
+            }
+            alerts.push(alert);
             if tr.to == "firing" {
                 firing.push((
                     rule.severity,
@@ -1292,6 +1310,8 @@ const SPARK_POINTS: usize = 24;
 /// What a sparkline covers before the alert fired, and its step
 const SPARK_RANGE: i64 = 3600;
 const SPARK_STEP: i64 = 150;
+/// A webhook's series cover the same hour with a point a minute, enough to draw it
+const SERIES_STEP: i64 = 60;
 const RESOLVED_COLOR: &str = "#2eb67d";
 const FLAP_COLOR: &str = "#a0a0a0";
 
@@ -1386,26 +1406,65 @@ fn spark_expr(expr: &str) -> Option<String> {
     })
 }
 
-/// The values behind each firing alert's sparkline: spark_expr over the hour before it fired, for
-/// the series with its labels. At most SLACK_MAX_CARDS queries per batch; one that fails leaves
-/// that card without a sparkline
-async fn slack_sparks(engine: &atalaya::promql::Backend, cfg: &Config, trs: &[&Transition]) -> HashMap<String, Vec<f64>> {
+/// The threshold a rule compares its series against, as the series sees it: `disk_used > 85` is
+/// `(">", 85)` and so is `85 < disk_used`. None when the comparison is not against a number
+fn spark_threshold(expr: &str) -> Option<(&'static str, f64)> {
+    use promql_parser::parser::{self, Expr};
+    let mut e = parser::parse(expr).ok()?;
+    while let Expr::Paren(p) = e {
+        e = *p.expr;
+    }
+    let Expr::Binary(b) = e else { return None };
+    if !b.op.is_comparison_operator() {
+        return None;
+    }
+    let op = |flip: bool| -> Option<&'static str> {
+        Some(match (b.op.to_string().as_str(), flip) {
+            (">", false) | ("<", true) => ">",
+            ("<", false) | (">", true) => "<",
+            (">=", false) | ("<=", true) => ">=",
+            ("<=", false) | (">=", true) => "<=",
+            ("==", _) => "==",
+            ("!=", _) => "!=",
+            _ => return None,
+        })
+    };
+    match (b.lhs.as_ref(), b.rhs.as_ref()) {
+        (_, Expr::NumberLiteral(n)) => Some((op(false)?, n.val)),
+        (Expr::NumberLiteral(n), _) => Some((op(true)?, n.val)),
+        _ => None,
+    }
+}
+
+/// The points behind each firing alert's sparkline or chart: spark_expr over the hour before it
+/// fired, one per `step`, for the series with its labels. At most SLACK_MAX_CARDS queries per
+/// batch; one that fails leaves that alert without them
+async fn alert_series(engine: &atalaya::promql::Backend, cfg: &Config, trs: &[&Transition], step: i64) -> HashMap<String, Vec<(i64, f64)>> {
     let mut out = HashMap::new();
     for tr in trs.iter().filter(|t| t.to == "firing").take(SLACK_MAX_CARDS) {
         let Some(rule) = cfg.rules.iter().find(|r| r.id == tr.rule && r.kind == Kind::Metric) else {
             continue;
         };
         let Some(expr) = spark_expr(&rule.expr) else { continue };
-        let Ok(r) = engine.range_for_alerts(&expr, tr.ts - SPARK_RANGE, tr.ts, SPARK_STEP).await else {
+        let Ok(r) = engine.range_for_alerts(&expr, tr.ts - SPARK_RANGE, tr.ts, step).await else {
             continue;
         };
         if let Output::Matrix(m) = r.output
             && let Some((_, pts)) = m.into_iter().find(|(l, _)| tr.labels.iter().all(|(k, v)| l.get(k) == Some(v)))
         {
-            out.insert(instance_key(&tr.rule, &tr.labels), pts.into_iter().map(|p| p.1).collect());
+            out.insert(instance_key(&tr.rule, &tr.labels), pts);
         }
     }
     out
+}
+
+/// The values behind each firing alert's Slack sparkline
+async fn slack_sparks(engine: &atalaya::promql::Backend, cfg: &Config, trs: &[&Transition]) -> HashMap<String, Vec<f64>> {
+    alert_series(engine, cfg, trs, SPARK_STEP)
+        .await
+        .into_iter()
+        .map(|(k, pts)| (k, pts.into_iter().map(|p| p.1).collect()))
+        .collect()
 }
 
 fn label_title(k: &str) -> &str {
@@ -1830,7 +1889,7 @@ rules:
             value: 80.0,
             since: None,
         };
-        let m = Message::build(&cfg, &[&t1, &t2, &t3], "en");
+        let m = Message::build(&cfg, &[&t1, &t2, &t3], "en", &HashMap::new());
         assert_eq!(m.worst, Some(Severity::Critical));
         assert!(m.title.contains("2 firing, 1 resolved"));
         let first = m.text.lines().next().unwrap();
@@ -1882,7 +1941,7 @@ rules:
     summary: { en: "{{mountpoint}} at {{value}} %", es: "{{mountpoint}} al {{value}} %" }
     runbook: { en: "https://wiki.example/disk", es: "https://wiki.example/disco" }
     dashboard: nodes
-  - { id: b, title: Only English, severity: info, expr: y, summary: "same" }
+  - { id: b, title: Only English, severity: info, expr: "y > 0.8", summary: "same" }
 "#,
         )
         .unwrap();
@@ -1896,8 +1955,14 @@ rules:
             80.0,
         );
         let b = tr("b", &[], "firing", 2000, Some(2000), 1.0);
-        let m = Message::build(&cfg, &[&a, &b], &cfg.defaults.lang);
+        let mut series = HashMap::new();
+        series.insert(instance_key("b", &b.labels), vec![(1940, 0.5), (1970, f64::NAN), (2000, 1.0)]);
+        series.insert(instance_key("a", &a.labels), vec![(1940, 70.0), (2000, 80.0)]);
+        let m = Message::build(&cfg, &[&a, &b], &cfg.defaults.lang, &series);
         assert_eq!(m.alerts[0]["title"], "Disco lleno");
+        assert!(m.alerts[0].get("series").is_none(), "a resolved alert goes without its series");
+        assert_eq!(m.alerts[1]["series"], json!([[1940, 0.5], [2000, 1.0]]), "without the points JSON cannot carry");
+        assert_eq!(m.alerts[1]["threshold"], json!({ "op": ">", "value": 0.8 }));
         assert_eq!(m.alerts[0]["summary"], "/ al 80 %");
         assert_eq!(m.alerts[0]["runbook"], "https://wiki.example/disco");
         assert_eq!((m.alerts[0]["since"].as_i64(), m.alerts[0]["ts"].as_i64()), (Some(800), Some(2000)));
@@ -2004,6 +2069,17 @@ rules:
         assert_eq!(spark_expr("100 * (1 - a / b) > 85").unwrap(), "100 * (1 - a / b)");
         assert_eq!(spark_expr("absent(up)").unwrap(), "absent(up)");
         assert!(spark_expr("not promql (").is_none());
+    }
+
+    #[test]
+    fn spark_threshold_as_the_series_sees_it() {
+        assert_eq!(spark_threshold("disk > 85"), Some((">", 85.0)));
+        assert_eq!(spark_threshold("85 < disk"), Some((">", 85.0)));
+        assert_eq!(spark_threshold("(free <= 0.1)"), Some(("<=", 0.1)));
+        assert_eq!(spark_threshold(r#"up{job="x"} == 0"#), Some(("==", 0.0)));
+        assert_eq!(spark_threshold("a > b"), None);
+        assert_eq!(spark_threshold("absent(up)"), None);
+        assert_eq!(spark_threshold("a + 1"), None);
     }
 
     #[test]

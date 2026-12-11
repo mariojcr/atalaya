@@ -110,13 +110,22 @@ A `webhook` channel POSTs each batch as JSON:
     "ts": 1765480000,                  // this transition
     "since": 1765479400,               // when it started firing (a resolved one: how long it lasted)
     "runbook": "https://…",            // or null
-    "links": { "alerts": "…/#/alerts", "dashboard": "…/#/dashboards/nodes", "logs": "…/#/logs?q=…" }
+    "links": { "alerts": "…/#/alerts", "dashboard": "…/#/dashboards/nodes", "logs": "…/#/logs?q=…" },
+    "series": [[1765476400, 78.2], [1765476460, 78.3], …],   // firing only: the hour before it fired
+    "threshold": { "op": ">", "value": 85 }                  // when the rule compares against a number
   }]
 }
 ```
 
 `links` is empty without `ATALAYA_PUBLIC_URL`; `dashboard` comes from the rule's
 `dashboard` and `logs` from its `job` label.
+
+`series` is what a chart of the alert draws: the rule's expression without the
+comparison (`disk_used > 85` → `disk_used`) over the hour before it fired, a point
+a minute (Unix seconds, value), for that alert's labels. Only firing alerts of
+metric rules carry it, up to 10 per batch, and an alert whose query fails goes
+without it. `threshold` is that comparison as the series sees it (`85 < x` is
+`{"op": ">", "value": 85}`).
 
 ### Slack
 
