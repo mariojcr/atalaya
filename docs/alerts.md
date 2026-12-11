@@ -11,6 +11,7 @@ defaults:
   for: 5m             # how long a condition must hold before firing
   group_wait: 30s     # notifications that happen within this window go together
   notify: [default]   # channels used by rules without their own `notify`
+  lang: en            # language of the rules' texts in notifications: en | es
 
 channels:
   default:
@@ -87,6 +88,44 @@ hold them (`url_env`, `token_env`, `bot_token_env`, `chat_id_env`). The alerts
 page shows whether each channel has its variables. `ATALAYA_PUBLIC_URL` adds a
 link to the UI to every notification. Notifications are sent on transitions;
 there are no periodic reminders for alerts that stay firing.
+
+`defaults.lang` picks the language of the rules' texts (title, summary and
+runbook) in every channel; a text without that language falls back to `en`.
+Atalaya's own words (`firing`, `resolved`, Slack's field names) stay in English.
+
+### Webhook
+
+A `webhook` channel POSTs each batch as JSON:
+
+```jsonc
+{
+  "status": "firing",                  // firing | resolved | mixed
+  "title": "atalaya · 1 warning firing",
+  "text": "🟠 Disk full (instance=host-1,mountpoint=/)\n   / at 91 %",
+  "alerts": [{
+    "rule": "disk-full", "title": "Disk full", "severity": "warning",
+    "state": "firing",                 // or resolved
+    "labels": { "instance": "host-1", "mountpoint": "/" },
+    "value": 91, "summary": "/ at 91 %",
+    "ts": 1765480000,                  // this transition
+    "since": 1765479400,               // when it started firing (a resolved one: how long it lasted)
+    "runbook": "https://…",            // or null
+    "links": { "alerts": "…/#/alerts", "dashboard": "…/#/dashboards/nodes", "logs": "…/#/logs?q=…" },
+    "series": [[1765476400, 78.2], [1765476460, 78.3], …],   // firing only: the hour before it fired
+    "threshold": { "op": ">", "value": 85 }                  // when the rule compares against a number
+  }]
+}
+```
+
+`links` is empty without `ATALAYA_PUBLIC_URL`; `dashboard` comes from the rule's
+`dashboard` and `logs` from its `job` label.
+
+`series` is what a chart of the alert draws: the rule's expression without the
+comparison (`disk_used > 85` → `disk_used`) over the hour before it fired, a point
+a minute (Unix seconds, value), for that alert's labels. Only firing alerts of
+metric rules carry it, up to 10 per batch, and an alert whose query fails goes
+without it. `threshold` is that comparison as the series sees it (`85 < x` is
+`{"op": ">", "value": 85}`).
 
 ### Slack
 
