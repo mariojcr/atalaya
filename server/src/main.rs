@@ -28,8 +28,9 @@
 //!   ATALAYA_REFRESH           seconds between refreshes of the pages that are not dashboards (60)
 //!   ATALAYA_VICTORIA_METRICS_URL  VictoriaMetrics (http://host:8428): PromQL runs there instead of on
 //!                             ClickHouse, for the dashboards, the home page, the timeline and the alert rules
-//!   ATALAYA_VICTORIA_USER         basic auth user for it (vmselect's -httpAuth.username), with its
-//!   ATALAYA_VICTORIA_PASSWORD     password; never in the URL, which is logged
+//!   ATALAYA_VICTORIA_USER         basic auth user for it and for VictoriaLogs (vmselect's
+//!   ATALAYA_VICTORIA_PASSWORD     -httpAuth.username, or a vmauth's), with its password; never in a
+//!                                 URL, which is logged
 //!   ATALAYA_VICTORIA_DOWNSAMPLING its -downsampling.period (7d:1m,42d:10m), so rate windows over old
 //!                             data are as wide as its samples are apart
 //!   ATALAYA_VICTORIA_LOGS_URL     VictoriaLogs (http://host:9428): logs are read there instead of from
@@ -82,6 +83,15 @@ async fn main() -> anyhow::Result<()> {
     let db = ident(&env("ATALAYA_DB", "atalaya"))?;
     let vm_url = env("ATALAYA_VICTORIA_METRICS_URL", "");
     let vl_url = env("ATALAYA_VICTORIA_LOGS_URL", "");
+    // One user for both, as the collector writes both with one: metrics and logs are read the same way
+    let victoria_auth = match env("ATALAYA_VICTORIA_USER", "") {
+        user if user.is_empty() => None,
+        user => {
+            let password = std::env::var("ATALAYA_VICTORIA_PASSWORD").unwrap_or_default();
+            anyhow::ensure!(!password.is_empty(), "ATALAYA_VICTORIA_USER is set and ATALAYA_VICTORIA_PASSWORD is empty");
+            Some((user, password))
+        }
+    };
     let promql = if vm_url.is_empty() {
         promql::Backend::Native(Box::new(promql::Engine::new(promql::store::Store::new(ch.clone(), db.clone()))))
     } else {
@@ -93,10 +103,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("PromQL on VictoriaMetrics at {vm_url}");
         let periods = promql::victoria::parse_downsampling(&env("ATALAYA_VICTORIA_DOWNSAMPLING", "")).context("ATALAYA_VICTORIA_DOWNSAMPLING")?;
         let mut vm = promql::victoria::VictoriaMetrics::new(&vm_url)?.with_downsampling(periods);
-        let user = env("ATALAYA_VICTORIA_USER", "");
-        if !user.is_empty() {
-            let password = std::env::var("ATALAYA_VICTORIA_PASSWORD").unwrap_or_default();
-            anyhow::ensure!(!password.is_empty(), "ATALAYA_VICTORIA_USER is set and ATALAYA_VICTORIA_PASSWORD is empty");
+        if let Some((user, password)) = victoria_auth.clone() {
             vm = vm.with_basic_auth(user, password);
         }
         promql::Backend::Victoria(vm)
@@ -104,8 +111,17 @@ async fn main() -> anyhow::Result<()> {
     let vlogs = if vl_url.is_empty() {
         None
     } else {
+        let parsed = reqwest::Url::parse(&vl_url).context("ATALAYA_VICTORIA_LOGS_URL")?;
+        anyhow::ensure!(
+            parsed.username().is_empty() && parsed.password().is_none(),
+            "ATALAYA_VICTORIA_LOGS_URL carries credentials: use ATALAYA_VICTORIA_USER and ATALAYA_VICTORIA_PASSWORD"
+        );
         tracing::info!("logs on VictoriaLogs at {vl_url}");
-        Some(vlogs::VictoriaLogs::new(&vl_url)?)
+        let mut vl = vlogs::VictoriaLogs::new(&vl_url)?;
+        if let Some((user, password)) = victoria_auth {
+            vl = vl.with_basic_auth(user, password);
+        }
+        Some(vl)
     };
     let app = Arc::new(App {
         promql,
