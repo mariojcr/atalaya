@@ -260,12 +260,13 @@ mod tests {
     use serde_json::json;
 
     /// A VictoriaMetrics that answers only with the right basic auth, and 401 otherwise
-    async fn guarded(expected: &'static str) -> String {
+    async fn guarded(expected: String) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
+                let expected = expected.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -297,10 +298,20 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A password made at run time, not written in the code (which code scanning takes for a real one),
+    /// and the Authorization header that carries it for `reader`
+    fn test_credentials() -> (String, String) {
+        use base64::Engine as _;
+        let password = format!("pw-{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        let header = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("reader:{password}")));
+        (password, header)
+    }
+
     #[tokio::test]
     async fn queries_carry_the_basic_auth_vmselect_asks_for() {
-        let url = guarded("Basic cmVhZGVyOnMzY3JldA==").await; // reader:s3cret
-        let vm = VictoriaMetrics::new(&url).unwrap().with_basic_auth("reader".into(), "s3cret".into());
+        let (password, header) = test_credentials();
+        let url = guarded(header).await;
+        let vm = VictoriaMetrics::new(&url).unwrap().with_basic_auth("reader".into(), password);
         vm.instant("1", 1700000000).await.unwrap();
         let anonymous = VictoriaMetrics::new(&url).unwrap();
         let err = anonymous.instant("1", 1700000000).await.err().expect("an anonymous query has to fail");

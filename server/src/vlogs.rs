@@ -315,12 +315,13 @@ mod tests {
     }
 
     /// A VictoriaLogs that answers a query only with the right basic auth, and 401 otherwise
-    async fn guarded(expected: &'static str) -> String {
+    async fn guarded(expected: String) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
+                let expected = expected.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -351,8 +352,14 @@ mod tests {
 
     #[tokio::test]
     async fn queries_carry_the_basic_auth_victorialogs_asks_for() {
-        let url = guarded("Basic cmVhZGVyOnMzY3JldA==").await; // reader:s3cret
-        let vl = VictoriaLogs::new(&url).unwrap().with_basic_auth("reader".into(), "s3cret".into());
+        // A password made at run time, not written in the code (which code scanning takes for a real one)
+        let password = format!("pw-{}-{:?}", std::process::id(), std::time::SystemTime::now());
+        let header = {
+            use base64::Engine as _;
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("reader:{password}")))
+        };
+        let url = guarded(header).await;
+        let vl = VictoriaLogs::new(&url).unwrap().with_basic_auth("reader".into(), password);
         assert_eq!(vl.query("*".into()).await.unwrap().len(), 1);
         let anonymous = VictoriaLogs::new(&url).unwrap();
         let err = anonymous.query("*".into()).await.expect_err("an anonymous query has to fail");
