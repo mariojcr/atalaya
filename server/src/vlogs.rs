@@ -35,6 +35,8 @@ const RESOURCE_PREFIXES: &[&str] = &["nomad.", "container.", "import.", "host."]
 pub struct VictoriaLogs {
     http: reqwest::Client,
     url: String,
+    /// Basic auth for a VictoriaLogs behind `-httpAuth.*` or a vmauth (ATALAYA_VICTORIA_USER)
+    auth: Option<(String, String)>,
 }
 
 impl VictoriaLogs {
@@ -45,18 +47,22 @@ impl VictoriaLogs {
                 .pool_idle_timeout(Duration::from_secs(5))
                 .build()?,
             url: url.trim_end_matches('/').to_owned(),
+            auth: None,
         })
+    }
+
+    pub fn with_basic_auth(mut self, user: String, password: String) -> Self {
+        self.auth = Some((user, password));
+        self
     }
 
     /// The JSON lines a LogsQL query returns (rows, or the rows of its stats pipe)
     pub async fn query(&self, q: String) -> Result<Vec<Value>> {
-        let resp = self
-            .http
-            .post(format!("{}/select/logsql/query", self.url))
-            .form(&[("query", q.as_str())])
-            .send()
-            .await
-            .map_err(|e| anyhow!(Unavailable(format!("unreachable: {e}"))))?;
+        let mut req = self.http.post(format!("{}/select/logsql/query", self.url)).form(&[("query", q.as_str())]);
+        if let Some((user, password)) = &self.auth {
+            req = req.basic_auth(user, Some(password));
+        }
+        let resp = req.send().await.map_err(|e| anyhow!(Unavailable(format!("unreachable: {e}"))))?;
         let status = resp.status();
         let body = resp.text().await.map_err(|e| anyhow!(Unavailable(format!("reading the answer: {e}"))))?;
         if status.is_server_error() || status.as_u16() == 429 {
@@ -306,5 +312,50 @@ mod tests {
         );
         assert_eq!(r["resource"], json!({"nomad.job": "api", "nomad.task": "web"}));
         assert_eq!(r["attributes"], json!({"status": "500", "level": "error"}));
+    }
+
+    /// A VictoriaLogs that answers a query only with the right basic auth, and 401 otherwise
+    async fn guarded(expected: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf).into_owned();
+                    let ok = head.lines().any(|l| {
+                        l.split_once(':')
+                            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("authorization") && v.trim() == expected)
+                    });
+                    let body = "{\"_time\":\"2026-12-15T10:00:00Z\",\"_msg\":\"hi\"}\n";
+                    let resp = if ok {
+                        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                    } else {
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-length: 12\r\nconnection: close\r\n\r\nUnauthorized".to_owned()
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn queries_carry_the_basic_auth_victorialogs_asks_for() {
+        let url = guarded("Basic cmVhZGVyOnMzY3JldA==").await; // reader:s3cret
+        let vl = VictoriaLogs::new(&url).unwrap().with_basic_auth("reader".into(), "s3cret".into());
+        assert_eq!(vl.query("*".into()).await.unwrap().len(), 1);
+        let anonymous = VictoriaLogs::new(&url).unwrap();
+        let err = anonymous.query("*".into()).await.expect_err("an anonymous query has to fail");
+        assert!(format!("{err:#}").contains("Unauthorized"), "{err:#}");
     }
 }
